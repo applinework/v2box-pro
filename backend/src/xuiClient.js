@@ -473,21 +473,63 @@ async function provisionUserOnInbounds({
       limitIp: panelConfig.defaultLimitIp || 2,
     });
 
-    const form = new URLSearchParams({
-      id: String(inbound.id),
-      settings: JSON.stringify({ clients: [payload] }),
-    });
+    const jsonHeaders = {
+      ...buildPanelHeaders(panelConfig, auth),
+      'Content-Type': 'application/json',
+    };
 
-    const res = await client.post('/panel/api/inbounds/addClient', form.toString(), {
-      headers: {
-        ...buildPanelHeaders(panelConfig, auth),
-        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+    // 1) Standard 3x-ui JSON payload: { id, settings: JSON.stringify({ clients: [payload] }) }
+    let res = await client.post(
+      '/panel/api/inbounds/addClient',
+      {
+        id: inbound.id,
+        settings: JSON.stringify({ clients: [payload] }),
       },
-    });
+      { headers: jsonHeaders }
+    );
+
+    // 2) Fallback for 3x-ui v3 alternate schema: { id, client: payload }
+    if (!res.data || res.data.success !== true) {
+      const altRes = await client.post(
+        '/panel/api/inbounds/addClient',
+        {
+          id: inbound.id,
+          client: payload,
+        },
+        { headers: jsonHeaders }
+      );
+      if (altRes.data?.success === true) {
+        res = altRes;
+      }
+    }
+
+    // 3) Fallback for legacy 3x-ui v2 form-urlencoded
+    if (!res.data || res.data.success !== true) {
+      const form = new URLSearchParams({
+        id: String(inbound.id),
+        settings: JSON.stringify({ clients: [payload] }),
+      });
+      const formRes = await client.post('/panel/api/inbounds/addClient', form.toString(), {
+        headers: {
+          ...buildPanelHeaders(panelConfig, auth),
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        },
+      });
+      if (formRes.data?.success === true) {
+        res = formRes;
+      }
+    }
 
     if (!res.data || res.data.success !== true) {
+      const detail =
+        typeof res.data === 'object'
+          ? res.data?.msg || JSON.stringify(res.data)
+          : String(res.data || '').slice(0, 160);
+      console.error(
+        `[3x-ui addClient failed] inbound=${inbound.id} (${inbound.remark}) status=${res.status} detail=${detail}`
+      );
       throw new Error(
-        `خطا در ساخت کلاینت روی اینباند ${inbound.remark}: ${res.data?.msg || 'نامشخص'}`
+        `خطا در ساخت کلاینت روی اینباند ${inbound.remark} (HTTP ${res.status}): ${detail || 'نامشخص'}`
       );
     }
 
