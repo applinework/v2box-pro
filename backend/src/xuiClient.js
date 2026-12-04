@@ -10,7 +10,9 @@ function normalizeBaseUrl(panelConfig) {
   if (basePath) {
     if (!basePath.startsWith('/')) basePath = `/${basePath}`;
     while (basePath.endsWith('/')) basePath = basePath.slice(0, -1);
-    return `${url}${basePath}`;
+    if (!url.endsWith(basePath)) {
+      return `${url}${basePath}`;
+    }
   }
   return url;
 }
@@ -38,6 +40,7 @@ function createHttpClient(panelConfig) {
 }
 
 async function loginToPanel(panelConfig) {
+  const baseUrl = normalizeBaseUrl(panelConfig);
   const client = createHttpClient(panelConfig);
   const body = new URLSearchParams({
     username: (panelConfig.username || '').trim(),
@@ -45,11 +48,23 @@ async function loginToPanel(panelConfig) {
   });
 
   const res = await client.post('/login', body.toString(), {
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'X-Requested-With': 'XMLHttpRequest',
+      Referer: `${baseUrl}/`,
+    },
   });
 
   if (res.status !== 200 || !res.data || res.data.success !== true) {
-    throw new Error(res.data?.msg || 'نام کاربری یا رمز عبور پنل 3x-ui اشتباه است.');
+    const preview =
+      typeof res.data === 'object'
+        ? JSON.stringify(res.data)
+        : String(res.data || '').slice(0, 180);
+    console.error(`[3x-ui login failed] url=${baseUrl}/login status=${res.status} body=${preview}`);
+    throw new Error(
+      res.data?.msg ||
+        `خطای ورود به پنل (HTTP ${res.status} - ${baseUrl}/login): ${preview || 'پاسخ نامعتبر'}`
+    );
   }
 
   const rawCookies = res.headers['set-cookie'] || [];
