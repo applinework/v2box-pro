@@ -39,7 +39,29 @@ function createHttpClient(panelConfig) {
   });
 }
 
-function buildPanelHeaders(panelConfig, cookieHeader = '') {
+function mergeCookies(existing, setCookieHeaders) {
+  const map = new Map();
+  if (existing) {
+    for (const part of existing.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx > 0) {
+        map.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
+      }
+    }
+  }
+  for (const raw of setCookieHeaders || []) {
+    const first = String(raw).split(';')[0];
+    const idx = first.indexOf('=');
+    if (idx > 0) {
+      map.set(first.slice(0, idx).trim(), first.slice(idx + 1).trim());
+    }
+  }
+  return Array.from(map.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+function buildPanelHeaders(panelConfig, { cookieHeader = '', csrfToken = '', bearerToken = '' } = {}) {
   const baseUrl = normalizeBaseUrl(panelConfig);
   let origin = baseUrl;
   try {
@@ -50,6 +72,7 @@ function buildPanelHeaders(panelConfig, cookieHeader = '') {
   const headers = {
     Origin: origin,
     Referer: `${baseUrl}/`,
+    Accept: 'application/json, text/plain, */*',
     'X-Requested-With': 'XMLHttpRequest',
     'Sec-Fetch-Site': 'same-origin',
     'Sec-Fetch-Mode': 'cors',
@@ -57,56 +80,152 @@ function buildPanelHeaders(panelConfig, cookieHeader = '') {
     'User-Agent':
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   };
-  if (cookieHeader) headers.Cookie = cookieHeader;
+  if (bearerToken) {
+    headers.Authorization = `Bearer ${bearerToken}`;
+  } else {
+    if (cookieHeader) headers.Cookie = cookieHeader;
+    if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+  }
   return headers;
+}
+
+async function fetchCsrfToken(client, panelConfig, initialCookies = '') {
+  let cookies = initialCookies;
+  let csrfToken = '';
+
+  // 1) Try 3x-ui v3 /csrf-token endpoint
+  try {
+    const r = await client.get('/csrf-token', {
+      headers: buildPanelHeaders(panelConfig, { cookieHeader: cookies }),
+    });
+    cookies = mergeCookies(cookies, r.headers['set-cookie']);
+    if (r.status === 200 && r.data) {
+      if (typeof r.data === 'string') {
+        csrfToken = r.data.trim();
+      } else if (typeof r.data === 'object') {
+        csrfToken =
+          r.data.token ||
+          r.data.csrfToken ||
+          r.data.csrf_token ||
+          r.data.obj?.token ||
+          r.data.obj ||
+          '';
+        if (typeof csrfToken !== 'string') csrfToken = '';
+      }
+    }
+    if (!csrfToken && r.headers['x-csrf-token']) {
+      csrfToken = String(r.headers['x-csrf-token']);
+    }
+  } catch {
+    // fallback below
+  }
+
+  // 2) Fallback: scrape <meta name="csrf-token"> or cookie from GET /
+  if (!csrfToken) {
+    try {
+      const r = await client.get('/', {
+        headers: buildPanelHeaders(panelConfig, { cookieHeader: cookies }),
+      });
+      cookies = mergeCookies(cookies, r.headers['set-cookie']);
+      if (r.headers['x-csrf-token']) {
+        csrfToken = String(r.headers['x-csrf-token']);
+      } else if (typeof r.data === 'string') {
+        const m = r.data.match(/<meta\s+name=["']csrf-token["']\s+content=["']([^"']+)["']/i);
+        if (m) csrfToken = m[1];
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // 3) Check cookie names like csrf_token / _csrf / XSRF-TOKEN
+  if (!csrfToken && cookies) {
+    for (const part of cookies.split(';')) {
+      const [k, v] = part.split('=').map((s) => (s || '').trim());
+      if (k && /csrf|xsrf/i.test(k) && v) {
+        csrfToken = decodeURIComponent(v);
+        break;
+      }
+    }
+  }
+
+  return { cookies, csrfToken };
 }
 
 async function loginToPanel(panelConfig) {
   const baseUrl = normalizeBaseUrl(panelConfig);
   const client = createHttpClient(panelConfig);
+  const username = (panelConfig.username || '').trim();
+  const password = (panelConfig.password || '').trim();
 
-  // Warm up GET / to capture any pre-login/CSRF cookies if panel issues them
-  let preCookies = '';
-  try {
-    const pre = await client.get('/', {
-      headers: buildPanelHeaders(panelConfig),
-    });
-    const rawPre = pre.headers['set-cookie'] || [];
-    preCookies = rawPre.map((c) => c.split(';')[0]).join('; ');
-  } catch {
-    // ignore pre-login fetch failure
+  // Mode 1: Direct 3x-ui v3 API Bearer Token
+  // Triggered if username is "token"/"api"/"bearer" or empty, OR password starts with "Bearer "
+  if (
+    password.toLowerCase().startsWith('bearer ') ||
+    ['token', 'api', 'bearer', ''].includes(username.toLowerCase())
+  ) {
+    const bearerToken = password.replace(/^bearer\s+/i, '').trim();
+    if (!bearerToken) {
+      throw new Error('توکن API پنل 3x-ui خالی است.');
+    }
+    return { client, auth: { bearerToken } };
   }
 
-  const body = new URLSearchParams({
-    username: (panelConfig.username || '').trim(),
-    password: panelConfig.password || '',
-  });
+  // Mode 2: Standard username + password login with 3x-ui v3 CSRF handshake
+  let { cookies, csrfToken } = await fetchCsrfToken(client, panelConfig);
 
-  const res = await client.post('/login', body.toString(), {
-    headers: {
-      ...buildPanelHeaders(panelConfig, preCookies),
-      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-    },
-  });
+  // Try JSON body first (3x-ui v3), then fallback to form-urlencoded (3x-ui v2)
+  let res = await client.post(
+    '/login',
+    { username, password },
+    {
+      headers: {
+        ...buildPanelHeaders(panelConfig, { cookieHeader: cookies, csrfToken }),
+        'Content-Type': 'application/json',
+      },
+    }
+  );
+
+  if (res.status !== 200 || !res.data || res.data.success !== true) {
+    // Fallback to form-urlencoded
+    const form = new URLSearchParams({ username, password });
+    const formRes = await client.post('/login', form.toString(), {
+      headers: {
+        ...buildPanelHeaders(panelConfig, { cookieHeader: cookies, csrfToken }),
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      },
+    });
+    if (formRes.status === 200 && formRes.data?.success === true) {
+      res = formRes;
+    } else if (res.status === 403 && formRes.status !== 403) {
+      res = formRes;
+    }
+  }
 
   if (res.status !== 200 || !res.data || res.data.success !== true) {
     const preview =
       typeof res.data === 'object'
         ? JSON.stringify(res.data)
         : String(res.data || '').slice(0, 180);
-    console.error(`[3x-ui login failed] url=${baseUrl}/login status=${res.status} body=${preview}`);
+    console.error(
+      `[3x-ui login failed] url=${baseUrl}/login status=${res.status} csrf=${csrfToken ? 'yes' : 'no'} body=${preview}`
+    );
     throw new Error(
       res.data?.msg ||
-        `خطای ورود به پنل (HTTP ${res.status} - ${baseUrl}/login): ${preview || 'دسترسی رد شد (403)'}`
+        `خطای ورود به پنل (HTTP ${res.status}): ${preview || 'دسترسی رد شد (می‌توانید از API Token پنل استفاده کنید)'}`
     );
   }
 
-  const rawCookies = res.headers['set-cookie'] || [];
-  const cookieHeader = rawCookies.map((c) => c.split(';')[0]).join('; ') || preCookies;
-  if (!cookieHeader) {
+  cookies = mergeCookies(cookies, res.headers['set-cookie']);
+  // Refresh CSRF token after login if needed for subsequent POST requests
+  const postCsrf = await fetchCsrfToken(client, panelConfig, cookies);
+  cookies = postCsrf.cookies || cookies;
+  csrfToken = postCsrf.csrfToken || csrfToken;
+
+  if (!cookies) {
     throw new Error('کوکی احراز هویت از پنل 3x-ui دریافت نشد.');
   }
-  return { client, cookieHeader };
+  return { client, auth: { cookieHeader: cookies, csrfToken } };
 }
 
 function parseInbound(raw) {
@@ -145,9 +264,9 @@ function parseInbound(raw) {
 }
 
 async function getInbounds(panelConfig) {
-  const { client, cookieHeader } = await loginToPanel(panelConfig);
+  const { client, auth } = await loginToPanel(panelConfig);
   const res = await client.get('/panel/api/inbounds/list', {
-    headers: buildPanelHeaders(panelConfig, cookieHeader),
+    headers: buildPanelHeaders(panelConfig, auth),
   });
 
   if (!res.data || res.data.success !== true) {
@@ -331,7 +450,7 @@ async function provisionUserOnInbounds({
   trafficLimitGb,
   expiryTimestampMs,
 }) {
-  const { client, cookieHeader } = await loginToPanel(panelConfig);
+  const { client, auth } = await loginToPanel(panelConfig);
   const totalBytes = trafficLimitGb > 0 ? trafficLimitGb * 1024 * 1024 * 1024 : 0;
   const host = getServerHost(panelConfig);
   const createdConfigs = [];
@@ -361,7 +480,7 @@ async function provisionUserOnInbounds({
 
     const res = await client.post('/panel/api/inbounds/addClient', form.toString(), {
       headers: {
-        ...buildPanelHeaders(panelConfig, cookieHeader),
+        ...buildPanelHeaders(panelConfig, auth),
         'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
       },
     });
@@ -403,7 +522,7 @@ async function provisionUserOnInbounds({
 }
 
 async function revokeUserFromPanel(panelConfig, userConfigs) {
-  const { client, cookieHeader } = await loginToPanel(panelConfig);
+  const { client, auth } = await loginToPanel(panelConfig);
   for (const item of userConfigs) {
     if (item.isManual || !item.inboundId) continue;
     const identifier =
@@ -414,7 +533,7 @@ async function revokeUserFromPanel(panelConfig, userConfigs) {
       await client.post(
         `/panel/api/inbounds/${item.inboundId}/delClient/${encodeURIComponent(identifier)}`,
         null,
-        { headers: buildPanelHeaders(panelConfig, cookieHeader) }
+        { headers: buildPanelHeaders(panelConfig, auth) }
       );
     } catch {
       // ignore if already deleted
@@ -424,13 +543,13 @@ async function revokeUserFromPanel(panelConfig, userConfigs) {
 
 async function getUserTraffics(panelConfig, clientEmails) {
   if (!clientEmails.length) return [];
-  const { client, cookieHeader } = await loginToPanel(panelConfig);
+  const { client, auth } = await loginToPanel(panelConfig);
   const results = [];
   for (const email of clientEmails) {
     try {
       const res = await client.get(
         `/panel/api/inbounds/getClientTraffics/${encodeURIComponent(email)}`,
-        { headers: buildPanelHeaders(panelConfig, cookieHeader) }
+        { headers: buildPanelHeaders(panelConfig, auth) }
       );
       if (res.data?.success && res.data.obj) {
         results.push(res.data.obj);
