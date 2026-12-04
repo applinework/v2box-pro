@@ -24,13 +24,14 @@ function getServerHost(panelConfig) {
 }
 
 function createHttpClient(panelConfig) {
-  const httpsAgent = panelConfig.allowSelfSignedCert
-    ? new https.Agent({ rejectUnauthorized: false })
-    : undefined;
+  const httpsAgent = new https.Agent({
+    rejectUnauthorized: !panelConfig.allowSelfSignedCert,
+    family: 4,
+  });
 
   return axios.create({
     baseURL: normalizeBaseUrl(panelConfig),
-    timeout: 15000,
+    timeout: 25000,
     httpsAgent,
     validateStatus: (status) => status < 500,
   });

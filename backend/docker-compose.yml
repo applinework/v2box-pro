@@ -3,8 +3,7 @@ services:
     build: .
     container_name: v2box-pro-backend
     restart: unless-stopped
-    ports:
-      - "3000:3000"
+    network_mode: host
     environment:
       - PORT=3000
       - JWT_SECRET=change_this_to_a_strong_random_secret
