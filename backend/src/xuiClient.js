@@ -39,9 +39,44 @@ function createHttpClient(panelConfig) {
   });
 }
 
+function buildPanelHeaders(panelConfig, cookieHeader = '') {
+  const baseUrl = normalizeBaseUrl(panelConfig);
+  let origin = baseUrl;
+  try {
+    origin = new URL(baseUrl).origin;
+  } catch {
+    // keep baseUrl
+  }
+  const headers = {
+    Origin: origin,
+    Referer: `${baseUrl}/`,
+    'X-Requested-With': 'XMLHttpRequest',
+    'Sec-Fetch-Site': 'same-origin',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Dest': 'empty',
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  };
+  if (cookieHeader) headers.Cookie = cookieHeader;
+  return headers;
+}
+
 async function loginToPanel(panelConfig) {
   const baseUrl = normalizeBaseUrl(panelConfig);
   const client = createHttpClient(panelConfig);
+
+  // Warm up GET / to capture any pre-login/CSRF cookies if panel issues them
+  let preCookies = '';
+  try {
+    const pre = await client.get('/', {
+      headers: buildPanelHeaders(panelConfig),
+    });
+    const rawPre = pre.headers['set-cookie'] || [];
+    preCookies = rawPre.map((c) => c.split(';')[0]).join('; ');
+  } catch {
+    // ignore pre-login fetch failure
+  }
+
   const body = new URLSearchParams({
     username: (panelConfig.username || '').trim(),
     password: panelConfig.password || '',
@@ -49,9 +84,8 @@ async function loginToPanel(panelConfig) {
 
   const res = await client.post('/login', body.toString(), {
     headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'X-Requested-With': 'XMLHttpRequest',
-      Referer: `${baseUrl}/`,
+      ...buildPanelHeaders(panelConfig, preCookies),
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
     },
   });
 
@@ -63,12 +97,12 @@ async function loginToPanel(panelConfig) {
     console.error(`[3x-ui login failed] url=${baseUrl}/login status=${res.status} body=${preview}`);
     throw new Error(
       res.data?.msg ||
-        `خطای ورود به پنل (HTTP ${res.status} - ${baseUrl}/login): ${preview || 'پاسخ نامعتبر'}`
+        `خطای ورود به پنل (HTTP ${res.status} - ${baseUrl}/login): ${preview || 'دسترسی رد شد (403)'}`
     );
   }
 
   const rawCookies = res.headers['set-cookie'] || [];
-  const cookieHeader = rawCookies.map((c) => c.split(';')[0]).join('; ');
+  const cookieHeader = rawCookies.map((c) => c.split(';')[0]).join('; ') || preCookies;
   if (!cookieHeader) {
     throw new Error('کوکی احراز هویت از پنل 3x-ui دریافت نشد.');
   }
@@ -113,7 +147,7 @@ function parseInbound(raw) {
 async function getInbounds(panelConfig) {
   const { client, cookieHeader } = await loginToPanel(panelConfig);
   const res = await client.get('/panel/api/inbounds/list', {
-    headers: { Cookie: cookieHeader },
+    headers: buildPanelHeaders(panelConfig, cookieHeader),
   });
 
   if (!res.data || res.data.success !== true) {
@@ -327,8 +361,8 @@ async function provisionUserOnInbounds({
 
     const res = await client.post('/panel/api/inbounds/addClient', form.toString(), {
       headers: {
-        Cookie: cookieHeader,
-        'Content-Type': 'application/x-www-form-urlencoded',
+        ...buildPanelHeaders(panelConfig, cookieHeader),
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
       },
     });
 
@@ -380,7 +414,7 @@ async function revokeUserFromPanel(panelConfig, userConfigs) {
       await client.post(
         `/panel/api/inbounds/${item.inboundId}/delClient/${encodeURIComponent(identifier)}`,
         null,
-        { headers: { Cookie: cookieHeader } }
+        { headers: buildPanelHeaders(panelConfig, cookieHeader) }
       );
     } catch {
       // ignore if already deleted
@@ -396,7 +430,7 @@ async function getUserTraffics(panelConfig, clientEmails) {
     try {
       const res = await client.get(
         `/panel/api/inbounds/getClientTraffics/${encodeURIComponent(email)}`,
-        { headers: { Cookie: cookieHeader } }
+        { headers: buildPanelHeaders(panelConfig, cookieHeader) }
       );
       if (res.data?.success && res.data.obj) {
         results.push(res.data.obj);
