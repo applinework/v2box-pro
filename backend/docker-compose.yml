@@ -1,0 +1,14 @@
+services:
+  v2box-backend:
+    build: .
+    container_name: v2box-pro-backend
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - JWT_SECRET=change_this_to_a_strong_random_secret
+      - DEFAULT_ADMIN_USER=admin
+      - DEFAULT_ADMIN_PASS=admin123
+    volumes:
+      - ./data:/app/data

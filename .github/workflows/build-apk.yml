@@ -1,0 +1,72 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: 'stable'
+
+      - name: Ensure Android platform files
+        run: flutter create --platforms=android . --org com.v2boxpro --project-name v2box_pro || true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Universal Release APK
+        run: flutter build apk --release
+
+      - name: Build Split-per-ABI Release APKs
+        run: flutter build apk --release --split-per-abi
+
+      - name: Prepare Release Assets
+        run: |
+          mkdir -p release-assets
+          cp build/app/outputs/flutter-apk/app-release.apk release-assets/V2BoxPro-universal.apk || true
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk release-assets/V2BoxPro-arm64-v8a.apk || true
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk release-assets/V2BoxPro-armeabi-v7a.apk || true
+          ls -lh release-assets/
+
+      - name: Upload APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: v2box-pro-apks
+          path: release-assets/*.apk
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.0.{0}', github.run_number) }}
+          name: V2Box Pro Release ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.0.{0}', github.run_number) }}
+          body: |
+            ### دانلود اپلیکیشن اندروید V2Box Pro
+            - **V2BoxPro-arm64-v8a.apk** (پیشنهادی برای اکثر گوشی‌های اندرویدی جدید)
+            - **V2BoxPro-universal.apk** (نسخه همگانی برای تمام گوشی‌ها)
+
+            **امکانات این نسخه:**
+            - ثبت‌نام و ورود آنلاین کاربران از گوشی‌های مختلف متصل به سرور بک‌اند Node.js
+            - ورود ادمین، اتصال امن پنل 3x-ui روی سرور و ساخت خودکار اینباندهای اختصاصی برای هر کاربر پس از تایید
+            - اتصال VPN واقعی با هسته Xray (`flutter_v2ray`)، تست پینگ، QR Code و نمایش مصرف ترافیک زنده
+          files: release-assets/*.apk
+          make_latest: true
