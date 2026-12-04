@@ -72,10 +72,10 @@ class AppUser {
       orElse: () => UserStatus.pending,
     );
     return AppUser(
-      id: json['id'] as String,
-      username: json['username'] as String,
+      id: json['id'] as String? ?? '',
+      username: json['username'] as String? ?? '',
       emailOrPhone: json['emailOrPhone'] as String? ?? '',
-      passwordHash: json['passwordHash'] as String,
+      passwordHash: json['passwordHash'] as String? ?? '',
       status: status,
       createdAt: DateTime.tryParse(json['createdAt'] as String? ?? '') ??
           DateTime.now(),

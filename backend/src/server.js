@@ -40,7 +40,7 @@ function requireRole(expectedRole) {
 
 function sanitizeUser(user) {
   const { passwordHash, ...rest } = user;
-  return rest;
+  return { ...rest, passwordHash: '' };
 }
 
 function sanitizePanelConfig(panelConfig) {
